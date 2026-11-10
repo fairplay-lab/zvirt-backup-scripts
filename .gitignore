@@ -1,0 +1,23 @@
+# Private configurations
+config.ini
+engine_config.ini
+hypervisor_config.ini
+ovirt.conf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Logs
+*.log
+
+# Backup archives and disk images
+*.backup
+*.qcow2
+*.tar.gz
+
+# Temporary files
+*.tmp
+*.part

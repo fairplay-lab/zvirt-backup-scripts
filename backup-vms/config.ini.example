@@ -1,0 +1,21 @@
+[general]
+backup_root = /backup
+script_path = <Путь до .../vendor/backup_vm.py>
+python_path = <Путь до окружения python: /opt/ovirt-backup-venv/bin/python>
+connection = zvirt
+
+[schedule]
+full_day = sunday
+
+[main]
+vm_uuid = <uuid ВМ main>
+
+[storage]
+vm_uuid = <uuid ВМ storage>
+
+[retention]
+enabled = true
+free_space_multiplier = 2
+min_full_chains_per_vm = 1
+check_before_backup = true
+check_after_backup = true

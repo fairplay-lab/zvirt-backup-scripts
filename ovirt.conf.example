@@ -1,0 +1,7 @@
+[zvirt]
+engine_url = https://zvirt.local
+username = <Имя пользователя с суффиксом: @internalsso>
+cafile = <Путь до сертификата zvirt .../ca.pem>
+secure = true
+password = <...>
+api_url = https://zvirt.local/ovirt-engine/api

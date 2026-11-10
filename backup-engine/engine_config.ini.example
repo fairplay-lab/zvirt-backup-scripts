@@ -1,0 +1,17 @@
+[ssh]
+host = 127.0.0.1
+user = enginebackup
+identity_file = <Путь к ssh ключу для беспарольного доступа>
+known_hosts = <Путь к known_hosts>
+connect_timeout = 10
+command_timeout = 600
+
+[storage]
+backup_dir = /backup/engine
+retention_days = 30
+minimum_archives = 1
+
+[events]
+enabled = false
+connection_config = <Путь к конфигу для подключения к ovirt: ovirt.conf>
+connection_section = zvirt
