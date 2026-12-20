@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/ovirt-backup-venv/bin/python
 """Remote zVirt Engine backup initiated and stored by the Backup Server."""
 
 import argparse
@@ -56,18 +56,33 @@ def ssh_prefix(cfg):
     return ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}", "-o", f"ConnectTimeout={cfg.getint('ssh', 'connect_timeout')}", "-o", "IdentitiesOnly=yes", f"{user}@{host}"]
 
 
+def check_host_error(cfg, proc):
+    if proc.returncode != 255:
+        return
+    error = proc.stderr
+    if isinstance(error, bytes):
+        error = error.decode(errors="replace")
+    if "Host key verification failed" in error or "REMOTE HOST IDENTIFICATION HAS CHANGED" in error:
+        host = cfg.get("ssh", "host")
+        known = cfg.get("ssh", "known_hosts")
+        raise BackupError(f"SSH refused host key for {host}. Check {known} for this exact "
+                          f"hostname and verify the fingerprint on the host console. {error[-1200:]}")
+
+
 def remote(cfg, command, *, output=None):
     args = ssh_prefix(cfg) + [shlex.join(command)]
     timeout = cfg.getint("ssh", "command_timeout")
     try:
         if output is None:
             proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            check_host_error(cfg, proc)
             if proc.returncode != 0:
                 raise BackupError(f"Remote command failed ({proc.returncode}): {(proc.stdout + proc.stderr)[-2500:]}")
             LOG.info("Remote command succeeded: %s", command[2] if len(command) > 2 else command[0])
             return proc.stdout + proc.stderr
         with output.open("wb") as sink:
             proc = subprocess.run(args, stdout=sink, stderr=subprocess.PIPE, timeout=timeout, check=False)
+        check_host_error(cfg, proc)
         if proc.returncode != 0:
             raise BackupError(f"Remote download failed ({proc.returncode}): {proc.stderr.decode(errors='replace')[-2500:]}")
         return None

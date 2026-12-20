@@ -1,8 +1,8 @@
 #!/opt/ovirt-backup-venv/bin/python
 """Conservative oVirt/zVirt backup orchestrator.
 
-Run from /root/backup-script. Uses the vendored official backup_vm.py.
-Only finished, managed full-backup chains are eligible for rotation.
+Uses the official vendored backup_vm.py; only finished managed chains rotate.
+Records owned API backup sessions so an interrupted run can be recovered safely.
 """
 import argparse
 import configparser
@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 import ovirtsdk4 as sdk
@@ -28,6 +29,14 @@ METADATA = 'metadata.json'
 LOG = logging.getLogger('backup')
 FILENAME_RE = re.compile(r'^\d{14}\.([0-9a-f-]{36})\.([0-9a-f-]{36})\.(full|incremental)\.qcow2$')
 CHAIN_RE = re.compile(r'^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(?:_\d\d)?$')
+BACKUP_ID_RE = re.compile(r"Waiting until backup ['\"]([0-9a-fA-F-]{36})['\"] is ready")
+BITMAP_RE = re.compile(r'(?:bitmap.{0,120}(?:does not exist|not found|invalid|missing)|'
+                       r'(?:does not exist|not found|invalid|missing).{0,120}bitmap|'
+                       r'full (?:vm )?backup (?:is )?(?:now )?needed)', re.I | re.S)
+TRANSFER_STOP_RE = re.compile(r'(?:transfer was stopped by system|'
+                              r'failed to create a signed image ticket)', re.I)
+TERMINAL_BACKUP_PHASES = {'succeeded', 'failed'}
+SESSION_SCHEMA = 1
 
 
 class BackupError(Exception):
@@ -36,6 +45,20 @@ class BackupError(Exception):
 
 class SkippedVM(BackupError):
     pass
+
+
+class VendorBackupError(BackupError):
+    def __init__(self, message, output, started_at):
+        super().__init__(message)
+        self.output = output
+        self.started_at = started_at
+
+
+class PostBackupRetentionError(BackupError):
+    """The backup is valid, but post-backup free-space policy failed."""
+    def __init__(self, message, alert_already_sent=False):
+        super().__init__(message)
+        self.alert_already_sent = alert_already_sent
 
 
 def fail(message):
@@ -49,7 +72,8 @@ def read_config(path):
     for s in ('general', 'schedule', 'retention'):
         if not c.has_section(s):
             fail(f'Missing config section [{s}]')
-    vms = [(s, c[s]['vm_uuid']) for s in c.sections() if s not in ('general', 'schedule', 'retention')]
+    vms = [(s, c[s]['vm_uuid']) for s in c.sections()
+           if s not in ('general', 'schedule', 'retention', 'recovery')]
     if not vms:
         fail('No VMs configured')
     for name, vmid in vms:
@@ -225,6 +249,173 @@ def engine_connection(auth):
                           ca_file=auth['cafile'])
 
 
+def wait_engine_ready(conn, timeout=120, delay=10):
+    """Avoid running a catch-up timer while Engine is still booting."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            conn.system_service().get()
+            return
+        except sdk.AuthError:
+            raise  # Wrong credentials: waiting cannot solve this.
+        except sdk.Error as exc:
+            if time.monotonic() >= deadline:
+                fail(f'Engine was not ready within {timeout}s: {exc}')
+            LOG.warning('Engine is not ready yet (%s); retrying in %ss', exc, delay)
+            time.sleep(delay)
+
+
+def phase_name(phase):
+    """SDK enum values differ in string representation across versions."""
+    return str(getattr(phase, 'value', phase)).lower()
+
+
+def session_path(root, name):
+    state_dir = root / '.backup-automation'
+    if state_dir.is_symlink() or (state_dir.exists() and not state_dir.is_dir()):
+        fail(f'Invalid session state directory: {state_dir}')
+    return state_dir / (name + '.json')
+
+
+def read_session(path, vmid):
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        fail(f'Unsafe backup session journal: {path}')
+    try:
+        with path.open(encoding='utf-8') as f:
+            record = json.load(f)
+        if record.get('schema') != SESSION_SCHEMA or record.get('vm_uuid') != vmid:
+            fail(f'Session journal does not belong to configured VM: {path}')
+        uuid.UUID(record['backup_uuid'])
+        dt.datetime.fromisoformat(record['started_at'])
+        return record
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        fail(f'Corrupt backup session journal {path}: {exc}')
+
+
+def save_session(path, name, vmid, backup_id, pid):
+    uuid.UUID(backup_id)
+    if path.exists() or path.is_symlink():
+        fail(f'Cannot replace unresolved backup session journal: {path}')
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    write_json_atomic(path, dict(schema=SESSION_SCHEMA, vm_name=name,
+                                 vm_uuid=vmid, backup_uuid=backup_id,
+                                 started_at=utc_now(), vendor_pid=pid))
+    os.chmod(path, 0o600)
+    LOG.info('Tracked owned backup session %s for %s', backup_id, name)
+
+
+def vendor_still_running(record):
+    """Never finalize if the old vendor subprocess is still executing."""
+    pid = record.get('vendor_pid')
+    if not isinstance(pid, int) or pid < 2:
+        return True  # Unknown owner process status: do not guess.
+    try:
+        cmdline = (Path('/proc') / str(pid) / 'cmdline').read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return b'backup_vm.py' in cmdline and record['vm_uuid'].encode() in cmdline
+
+
+def backup_service(conn, vmid, backup_id):
+    return conn.system_service().vms_service().vm_service(vmid).backups_service().backup_service(backup_id)
+
+
+def poll_finalized(service, backup_id, timeout=120):
+    until = time.monotonic() + timeout
+    while True:
+        phase = phase_name(service.get().phase)
+        if phase in TERMINAL_BACKUP_PHASES:
+            return phase
+        if phase not in ('ready', 'finalizing'):
+            fail(f'Backup {backup_id} in unexpected phase {phase}; manual inspection needed')
+        if time.monotonic() >= until:
+            fail(f'Timeout waiting for backup {backup_id} finalization (phase={phase})')
+        time.sleep(3)
+
+
+def active_transfers_for_backup(conn, backup_id):
+    """Look for transfers explicitly associated with this backup UUID."""
+    transfers = conn.system_service().image_transfers_service().list()
+    active = []
+    terminal = {'finished_success', 'finished_failure', 'cancelled', 'canceled'}
+    for transfer in transfers:
+        owner = getattr(transfer, 'backup', None)
+        if owner is not None and getattr(owner, 'id', None) == backup_id:
+            if phase_name(transfer.phase) not in terminal:
+                active.append(transfer.id)
+    return active
+
+
+def finish_owned_session(conn, path, vmid, immediate=False, min_age_minutes=60):
+    """Finalize *only* a session whose UUID this script persisted locally."""
+    record = read_session(path, vmid)
+    if record is None:
+        return
+    backup_id = record['backup_uuid']
+    service = backup_service(conn, vmid, backup_id)
+    try:
+        phase = phase_name(service.get().phase)
+    except sdk.NotFoundError:
+        LOG.warning('Previously owned session %s no longer exists in Engine', backup_id)
+        path.unlink()
+        return
+    if phase in TERMINAL_BACKUP_PHASES:
+        LOG.info('Owned session %s already finished (%s)', backup_id, phase)
+        path.unlink()
+        return
+    if vendor_still_running(record):
+        fail(f'Owned backup {backup_id} has a running/unknown vendor process; will not stop')
+    age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(record['started_at'])).total_seconds()
+    if not immediate and age < min_age_minutes * 60:
+        fail(f'Owned backup {backup_id} is only {age/60:.0f} min old; '
+             f'automatic cleanup requires {min_age_minutes} min')
+    if phase not in ('ready', 'finalizing'):
+        fail(f'Owned backup {backup_id} is in phase {phase}, not safe to finalize')
+    # An active ImageIO transfer must finish or be investigated separately.
+    transfers = active_transfers_for_backup(conn, backup_id)
+    if transfers:
+        fail(f'Backup {backup_id} still has active image transfers {transfers}; refusing finalize')
+    if phase == 'ready':
+        LOG.warning('Finalizing abandoned owned backup %s', backup_id)
+        service.finalize()
+    result = poll_finalized(service, backup_id)
+    LOG.info('Owned backup %s finalized: %s', backup_id, result)
+    path.unlink()
+    send_event(conn, 'WARNING',
+               f'Recovered abandoned backup session for {record["vm_name"]}: '
+               f'{backup_id}, final phase={result}')
+
+
+def reconcile_sessions(conn, name, vmid, root, dry_run, stale_minutes):
+    """Preflight: reject foreign active backups; recover stale owned ones."""
+    path = session_path(root, name)
+    record = read_session(path, vmid)
+    if record:
+        owned_id = record['backup_uuid']
+        if dry_run:
+            phase = phase_name(backup_service(conn, vmid, owned_id).get().phase)
+            LOG.warning('[DRY RUN] owned session %s phase=%s; no cleanup performed',
+                        owned_id, phase)
+        else:
+            # Check the exact journaled session, not a possibly paginated list.
+            finish_owned_session(conn, path, vmid, min_age_minutes=stale_minutes)
+    backups = conn.system_service().vms_service().vm_service(vmid).backups_service().list()
+    active = {b.id: phase_name(b.phase) for b in backups
+              if phase_name(b.phase) not in TERMINAL_BACKUP_PHASES}
+    foreign = {bid: phase for bid, phase in active.items()
+               if not record or bid != record['backup_uuid']}
+    if foreign:
+        fail(f'VM {name} has unowned active backup sessions {foreign}; '
+             'manual inspection required; no session will be stopped')
+    if active and not dry_run:
+        fail(f'VM {name} still has active backup sessions: {active}')
+    return path
+
+
 def send_event(conn, severity, description):
     if conn is None:
         LOG.warning('Engine event unavailable: %s', description)
@@ -256,6 +447,24 @@ def get_vm_state(conn, vmid):
             fail(f'Disk {disk.alias} incremental backup not enabled: {disk.backup}')
         disks.append(disk)
     return vm, disks
+
+
+def wait_vm_ready(conn, vmid, dry_run=False, attempts=4, delay=15):
+    """Allow Engine, disks, and guests a short startup grace period."""
+    for attempt in range(attempts):
+        try:
+            return get_vm_state(conn, vmid)
+        except SkippedVM:
+            if dry_run or attempt == attempts - 1:
+                raise
+            LOG.warning('VM not running/ready (attempt %s/%s); retry in %ss',
+                        attempt + 1, attempts, delay)
+        except BackupError as exc:
+            # Disk LOCKED/ILLEGAL may be transient. Configuration errors are not.
+            if 'not OK:' not in str(exc) or dry_run or attempt == attempts - 1:
+                raise
+            LOG.warning('VM disk not ready: %s; retry in %ss', exc, delay)
+        time.sleep(delay)
 
 
 def require_storage(root):
@@ -331,8 +540,55 @@ def choose_chain_folder(vm_dir):
     return folder
 
 
-def run_vendor(py, script, section, kind, vm_uuid, folder, checkpoint, disk_ids):
-    cmd = [py, script, '-c', section, kind, '--backup-dir', str(folder)]
+
+def quarantine_failed_images(folder, old_files):
+    """Preserve failed incremental images without poisoning the valid chain."""
+    new_files = [p for p in folder.glob('*.qcow2') if p.name not in old_files]
+    if not new_files:
+        return
+    quarantine_root = folder / '.failed-attempts'
+    if quarantine_root.is_symlink() or (quarantine_root.exists() and not quarantine_root.is_dir()):
+        fail(f'Unsafe failed-attempts directory: {quarantine_root}')
+    attempt_dir = quarantine_root / dt.datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
+    attempt_dir.mkdir(mode=0o700, parents=True)
+    for f in new_files:
+        if f.is_symlink() or not f.is_file():
+            fail(f'Unsafe backup artifact; move manually: {f}')
+        f.rename(attempt_dir / f.name)
+    LOG.warning('Moved %s failed files for manual inspection to %s', len(new_files), attempt_dir)
+
+
+def has_bitmap_failure(conn, exc):
+    """Use vendor stderr and, if necessary, recent Engine audit events."""
+    if BITMAP_RE.search(exc.output):
+        return True
+    try:
+        # The Engine may log the VDSM bitmap error even when the vendor
+        # process only sees a generic image-transfer failure.
+        since = exc.started_at - dt.timedelta(seconds=15)
+        for event in conn.system_service().events_service().list(max=100):
+            description = getattr(event, 'description', '') or ''
+            timestamp = getattr(event, 'time', None)
+            if not timestamp or not BITMAP_RE.search(description):
+                continue
+            if isinstance(timestamp, str):
+                timestamp = dt.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=dt.timezone.utc)
+            if since <= timestamp.astimezone(dt.timezone.utc) <= dt.datetime.now(dt.timezone.utc):
+                LOG.warning('Engine recently reported missing/invalid bitmap: %s', description[:400])
+                return True
+    except Exception as lookup_error:
+        LOG.warning('Cannot examine Engine bitmap events: %s', lookup_error)
+    if TRANSFER_STOP_RE.search(exc.output):
+        LOG.warning('Ambiguous transfer failure: a single conservative FULL retry is permitted')
+        return True
+    return False
+
+
+def run_vendor(py, script, section, kind, name, vm_uuid, folder, checkpoint,
+               disk_ids, conn, journal):
+    cmd = [py, '-u', script, '-c', section, kind, '--backup-dir', str(folder)]
     for d in disk_ids:
         cmd += ['--disk-uuid', d]
     if kind == 'incremental':
@@ -340,23 +596,58 @@ def run_vendor(py, script, section, kind, vm_uuid, folder, checkpoint, disk_ids)
     cmd += [vm_uuid]
     LOG.info('Running vendor backup for %s in %s', kind, folder)
     # Vendor reads ~/.config/ovirt.conf. Never log its password.
+    started_at = dt.datetime.now(dt.timezone.utc)
+    recent_output = []
     success = False
     with subprocess.Popen(cmd, cwd=str(BASE / 'vendor'), text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1) as proc:
         for line in proc.stdout:
             line = line.rstrip('\n')
             LOG.info('vendor: %s', line)
+            recent_output.append(line)
+            if len(recent_output) > 600:
+                del recent_output[:100]
+            # The official vendor example emits this immediately after its
+            # Engine start call, before waiting for READY.
+            match = BACKUP_ID_RE.search(line)
+            if match and not journal.exists():
+                save_session(journal, name, vm_uuid, match.group(1), proc.pid)
             if 'completed successfully' in line:
                 success = True
         result = proc.wait()
+    # Vendor has exited: clean up its *recorded* session even on failure.
+    # Never remove a journal when Engine cleanup failed.
+    try:
+        finish_owned_session(conn, journal, vm_uuid, immediate=True)
+    except Exception as exc:
+        fail(f'Vendor exited but own backup session cleanup failed: {exc}; '
+             f'original vendor exit code={result}')
     if result:
-        fail(f'Vendor backup failed with exit code {result}, see journal')
+        raise VendorBackupError(f'Vendor backup failed with exit code {result}, see journal',
+                                '\n'.join(recent_output), started_at)
     if not success:
-        fail('Vendor did not report successful completion')
+        raise VendorBackupError('Vendor did not report successful completion',
+                                '\n'.join(recent_output), started_at)
+
+
+def needs_full(vm_dir, current):
+    """Retry a missed full even on an incremental day. Never adopt partial data."""
+    if current is None:
+        return True
+    latest = current[0].name
+    # Chain names are sortable local timestamps, with an optional counter.
+    return any(p.name > latest and CHAIN_RE.fullmatch(p.name)
+               and not p.is_symlink() and p.is_dir()
+               and not (p / METADATA).exists()
+               for p in vm_dir.iterdir())
 
 
 def process_vm(name, vmid, mode, c, root, all_chains, conn, dry_run):
-    vm, disks = get_vm_state(conn, vmid)
+    stale_minutes = c.getint('recovery', 'stale_session_minutes', fallback=60)
+    if stale_minutes < 15:
+        fail('recovery.stale_session_minutes must be >= 15')
+    journal = reconcile_sessions(conn, name, vmid, root, dry_run, stale_minutes)
+    vm, disks = wait_vm_ready(conn, vmid, dry_run=dry_run)
     disk_ids = sorted(x.id for x in disks)
     size_sum = sum(x.provisioned_size for x in disks)
     target = int(size_sum * c.getfloat('retention', 'free_space_multiplier'))
@@ -379,21 +670,23 @@ def process_vm(name, vmid, mode, c, root, all_chains, conn, dry_run):
         if not rotation(root, all_chains, target, protected, dry_run, conn, enabled, min_count):
             fail(f'{name}: insufficient space before backup')
 
-    if mode == 'incremental' and current is None:
-        LOG.warning('%s has no managed chain: starting a FULL backup', name)
+    if mode == 'incremental' and needs_full(vm_dir, current):
+        LOG.warning('%s has no complete latest full: starting a FULL backup', name)
         kind = 'full'
     else:
         kind = mode
 
+    def new_full():
+        path = choose_chain_folder(vm_dir)
+        meta = dict(schema=1, state='in_progress', vm_name=name, vm_uuid=vmid,
+                    created_at=utc_now(), disk_ids=disk_ids,
+                    last_checkpoint=None, backups=[])
+        return path, meta
+
     if kind == 'full':
-        folder = choose_chain_folder(vm_dir)
-        metadata = dict(schema=1, state='in_progress', vm_name=name, vm_uuid=vmid,
-                        created_at=utc_now(), disk_ids=disk_ids,
-                        last_checkpoint=None, backups=[])
+        folder, metadata = new_full()
     else:
         folder, metadata = current
-        metadata = json.loads(json.dumps(metadata))
-        metadata['state'] = 'in_progress'
 
     if dry_run:
         LOG.info('[DRY RUN] %s %s -> %s (required free > %.1f GiB)', kind, name, folder, target/2**30)
@@ -406,36 +699,77 @@ def process_vm(name, vmid, mode, c, root, all_chains, conn, dry_run):
 
     if not vm_dir.exists():
         vm_dir.mkdir(mode=0o700)
-    if kind == 'full':
-        folder.mkdir(mode=0o700)
-    # Do not rewrite previously valid metadata on incremental failure.
-    old_files = list_backup_files(folder)
-    try:
-        run_vendor(c['general']['python_path'], c['general']['script_path'],
-                   c['general']['connection'], kind, vmid, folder,
-                   current[1]['last_checkpoint'] if current else None, disk_ids)
-        checkpoint, files = inspect_generated_files(folder, old_files, kind, disk_ids)
-        metadata['backups'].append(dict(kind=kind, checkpoint=checkpoint,
-                                        timestamp=utc_now(), files=files))
-        metadata['last_checkpoint'] = checkpoint
-        metadata['state'] = 'complete'
-        verify_chain(folder, metadata)
-        write_json_atomic(folder / METADATA, metadata)
-        if kind == 'full':
-            all_chains[name].append((folder, metadata))
-        else:
-            all_chains[name][-1] = (folder, metadata)
-        LOG.info('SUCCESS: %s %s checkpoint=%s', name, kind, checkpoint)
-        send_event(conn, 'NORMAL', f'Backup completed: VM={name}, type={kind}, checkpoint={checkpoint}')
-    except Exception:
-        # Leave partial files in place for manual diagnosis. Never delete them.
-        LOG.error('Backup incomplete, contents retained for inspection: %s', folder)
-        raise
+
+    def perform(backup_kind, target_folder, prior_metadata, from_checkpoint):
+        if backup_kind == 'full':
+            target_folder.mkdir(mode=0o700)
+        # Never rewrite previously valid metadata until ALL checks succeed.
+        old_files = set(list_backup_files(target_folder))
+        try:
+            run_vendor(c['general']['python_path'], c['general']['script_path'],
+                       c['general']['connection'], backup_kind, name, vmid,
+                       target_folder, from_checkpoint, disk_ids, conn, journal)
+            checkpoint, files = inspect_generated_files(target_folder, old_files,
+                                                         backup_kind, disk_ids)
+            new_meta = json.loads(json.dumps(prior_metadata))
+            new_meta['backups'].append(dict(kind=backup_kind, checkpoint=checkpoint,
+                                            timestamp=utc_now(), files=files))
+            new_meta['last_checkpoint'] = checkpoint
+            new_meta['state'] = 'complete'
+            verify_chain(target_folder, new_meta)
+            write_json_atomic(target_folder / METADATA, new_meta)
+            if backup_kind == 'full':
+                all_chains[name].append((target_folder, new_meta))
+            else:
+                all_chains[name][-1] = (target_folder, new_meta)
+            return checkpoint
+        except Exception:
+            if backup_kind == 'incremental':
+                # Quarantine only new files, without changing the complete
+                # metadata or backing images of the working full chain.
+                quarantine_failed_images(target_folder, old_files)
+            LOG.error('Backup incomplete, contents retained for inspection: %s', target_folder)
+            raise
+
+    recovered_with_full = mode == 'incremental' and kind == 'full'
+    if kind == 'incremental':
+        try:
+            checkpoint = perform('incremental', folder, metadata, metadata['last_checkpoint'])
+        except VendorBackupError as exc:
+            if not has_bitmap_failure(conn, exc):
+                raise
+            LOG.warning('Missing/invalid bitmap or aborted image transfer for %s; '
+                        'attempting a fresh FULL backup (old chain preserved)', name)
+            send_event(conn, 'WARNING',
+                       f'Incremental failed for {name}: suspected invalid bitmap; retrying as FULL')
+            # Ensure the failed attempt did not leave an active backup session.
+            reconcile_sessions(conn, name, vmid, root, dry_run=False,
+                               stale_minutes=stale_minutes)
+            folder, metadata = new_full()
+            kind = 'full'
+            checkpoint = perform('full', folder, metadata, None)
+            recovered_with_full = True
+    else:
+        checkpoint = perform('full', folder, metadata, None)
+
+    LOG.info('SUCCESS: %s %s checkpoint=%s', name, kind, checkpoint)
+    send_event(conn, 'NORMAL', f'Backup completed: VM={name}, type={kind}, checkpoint={checkpoint}')
 
     if c.getboolean('retention', 'check_after_backup'):
         # Keep the just-completed chain. Rotation never deletes an active chain.
-        if not rotation(root, all_chains, target, {folder}, dry_run, conn, enabled, min_count):
-            fail(f'{name}: backup succeeded but disk space below threshold; operator action needed')
+        protected_after = {folder}
+        if recovered_with_full and current:
+            protected_after.add(current[0])  # Keep original chain during recovery run.
+        try:
+            enough_space = rotation(root, all_chains, target, protected_after,
+                                    dry_run, conn, enabled, min_count)
+        except BackupError as exc:
+            raise PostBackupRetentionError(f'{name}: backup saved; post-backup retention failed: {exc}') from exc
+        if not enough_space:
+            # rotation() has already emitted the detailed Engine ALERT.
+            raise PostBackupRetentionError(
+                f'{name}: backup saved; free space is below threshold, operator action needed',
+                alert_already_sent=True)
 
 
 def main():
@@ -453,7 +787,7 @@ def main():
     require_storage(root)
     auth = load_auth(c['general']['connection'])
     if not Path(c['general']['script_path']).resolve().is_relative_to(BASE / 'vendor'):
-        fail('Vendor script must reside under /root/backup-script/vendor')
+        fail(f'Vendor script must reside under {BASE / "vendor"}')
     if not Path(c['general']['script_path']).is_file():
         fail('Vendor backup script missing')
     lock = BASE / '.backup.lock'
@@ -473,8 +807,8 @@ def main():
         conn = None
         try:
             conn = engine_connection(auth)
-            # Validate authentication first, without changing anything.
-            conn.system_service().get()
+            # A missed systemd timer may fire before Engine has finished booting.
+            wait_engine_ready(conn)
             for name, vmid in vms:
                 try:
                     process_vm(name, vmid, mode, c, root, chains, conn, args.dry_run)
@@ -483,6 +817,11 @@ def main():
                     LOG.warning('SKIPPED %s: %s', name, exc)
                     if not args.dry_run:
                         send_event(conn, 'WARNING', f'Backup skipped for {name}: {exc}')
+                except PostBackupRetentionError as exc:
+                    failures += 1
+                    LOG.error('BACKUP SAVED, RETENTION FAILED %s: %s', name, exc)
+                    if not args.dry_run and not exc.alert_already_sent:
+                        send_event(conn, 'ALERT', f'Backup saved for {name}, retention FAILED: {exc}')
                 except Exception as exc:
                     failures += 1
                     LOG.exception('FAILED %s: %s', name, exc)
